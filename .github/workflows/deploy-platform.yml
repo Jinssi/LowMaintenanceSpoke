@@ -1,0 +1,141 @@
+name: Deploy Azure platform
+
+on:
+  workflow_dispatch:
+    inputs:
+      github_environment:
+        description: GitHub environment containing Azure OIDC credentials
+        required: true
+        type: environment
+      environment_name:
+        description: Resource-name environment suffix (2-6 characters)
+        required: true
+        default: dev
+        type: string
+      mode:
+        description: Preview changes or apply them
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - apply
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: ${{ inputs.mode }} ${{ inputs.environment_name }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.github_environment }}
+    env:
+      AZD_ENV_NAME: ${{ inputs.github_environment }}
+      ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION || 'swedencentral' }}
+      WORKLOAD_NAME: ${{ vars.WORKLOAD_NAME || 'lowmaint' }}
+      ALERT_EMAILS: ${{ vars.ALERT_EMAILS || '' }}
+      DEPLOY_TEST_HUB: ${{ vars.DEPLOY_TEST_HUB || 'false' }}
+      HUB_VNET_RESOURCE_ID: ${{ vars.HUB_VNET_RESOURCE_ID || '' }}
+      HUB_FIREWALL_PRIVATE_IP: ${{ vars.HUB_FIREWALL_PRIVATE_IP || '' }}
+      JUMPBOX_SSH_PUBLIC_KEY: ${{ secrets.JUMPBOX_SSH_PUBLIC_KEY || '' }}
+      DEPLOY_APP_GATEWAY: ${{ vars.DEPLOY_APP_GATEWAY || 'false' }}
+      APPS_DNS_SUFFIX: ${{ vars.APPS_DNS_SUFFIX || '' }}
+      APPS_CERTIFICATE_NAME: ${{ vars.APPS_CERTIFICATE_NAME || '' }}
+      APPS_CA_CERT_BASE64: ${{ secrets.APPS_CA_CERT_BASE64 || '' }}
+      DEPLOY_SRE_AGENTS: ${{ vars.DEPLOY_SRE_AGENTS || 'true' }}
+      SRE_AGENT_NETWORK_MODE: ${{ vars.SRE_AGENT_NETWORK_MODE || 'AzureVNet' }}
+      SRE_OPERATORS_GROUP_ID: ${{ vars.SRE_OPERATORS_GROUP_ID || '' }}
+      AZURE_PRINCIPAL_ID: ${{ vars.AZURE_PRINCIPAL_ID || '' }}
+      ADMIN_PRINCIPAL_TYPE: ${{ vars.ADMIN_PRINCIPAL_TYPE || 'ServicePrincipal' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: Azure/setup-azd@v2
+
+      - name: Authenticate azd
+        shell: pwsh
+        run: |
+          azd auth login `
+            --client-id "${{ secrets.AZURE_CLIENT_ID }}" `
+            --federated-credential-provider github `
+            --tenant-id "${{ secrets.AZURE_TENANT_ID }}"
+
+      - name: Configure azd environment
+        shell: pwsh
+        run: |
+          if ($env:ENVIRONMENT_NAME -notmatch '^[a-z0-9-]{2,6}$') {
+            throw 'ENVIRONMENT_NAME must contain 2-6 lowercase letters, digits, or hyphens.'
+          }
+
+          azd env new $env:AZD_ENV_NAME `
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" `
+            --location $env:AZURE_LOCATION `
+            --no-prompt
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to create the azd environment.' }
+
+          $principalId = $env:AZURE_PRINCIPAL_ID
+          if ([string]::IsNullOrWhiteSpace($principalId)) {
+            $token = az account get-access-token --resource https://management.azure.com --query accessToken -o tsv
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($token)) {
+              throw 'Failed to acquire a token for the deployment identity.'
+            }
+            $payload = $token.Split('.')[1].Replace('-', '+').Replace('_', '/')
+            $payload += '=' * ((4 - ($payload.Length % 4)) % 4)
+            $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+            $principalId = $claims.oid
+            if ([string]::IsNullOrWhiteSpace($principalId)) {
+              throw 'The deployment identity token does not contain an object ID (oid) claim.'
+            }
+          }
+
+          $values = @{
+            ENVIRONMENT_NAME = $env:ENVIRONMENT_NAME
+            WORKLOAD_NAME = $env:WORKLOAD_NAME
+            ALERT_EMAILS = $env:ALERT_EMAILS
+            DEPLOY_TEST_HUB = $env:DEPLOY_TEST_HUB
+            HUB_VNET_RESOURCE_ID = $env:HUB_VNET_RESOURCE_ID
+            HUB_FIREWALL_PRIVATE_IP = $env:HUB_FIREWALL_PRIVATE_IP
+            JUMPBOX_SSH_PUBLIC_KEY = $env:JUMPBOX_SSH_PUBLIC_KEY
+            DEPLOY_APP_GATEWAY = $env:DEPLOY_APP_GATEWAY
+            APPS_DNS_SUFFIX = $env:APPS_DNS_SUFFIX
+            APPS_CERTIFICATE_NAME = $env:APPS_CERTIFICATE_NAME
+            APPS_CA_CERT_BASE64 = $env:APPS_CA_CERT_BASE64
+            DEPLOY_SRE_AGENTS = $env:DEPLOY_SRE_AGENTS
+            SRE_AGENT_NETWORK_MODE = $env:SRE_AGENT_NETWORK_MODE
+            SRE_OPERATORS_GROUP_ID = $env:SRE_OPERATORS_GROUP_ID
+            AZURE_PRINCIPAL_ID = $principalId
+            ADMIN_PRINCIPAL_TYPE = $env:ADMIN_PRINCIPAL_TYPE
+          }
+
+          foreach ($entry in $values.GetEnumerator()) {
+            if ([string]::IsNullOrWhiteSpace([string]$entry.Value)) { continue }
+            azd env set $entry.Key $entry.Value
+            if ($LASTEXITCODE -ne 0) { throw "Failed to set $($entry.Key)." }
+          }
+
+      - name: Validate templates and SRE payloads
+        shell: pwsh
+        run: |
+          az bicep build --file infra/main.bicep
+          if ($LASTEXITCODE -ne 0) { throw 'Platform Bicep validation failed.' }
+          az bicep build-params --file infra/main.bicepparam
+          if ($LASTEXITCODE -ne 0) { throw 'Platform parameter validation failed.' }
+          az bicep build-params --file apps/hello/main.bicepparam
+          if ($LASTEXITCODE -ne 0) { throw 'App parameter validation failed.' }
+          ./scripts/configure-sre-agents.ps1 -DryRun -OutputPath "$env:RUNNER_TEMP/sre-preview"
+
+      - name: Preview platform deployment
+        if: ${{ inputs.mode == 'preview' }}
+        run: azd provision --preview --no-prompt
+
+      - name: Apply platform deployment
+        if: ${{ inputs.mode == 'apply' }}
+        run: azd provision --no-prompt

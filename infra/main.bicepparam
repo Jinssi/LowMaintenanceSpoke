@@ -2,9 +2,10 @@ using './main.bicep'
 
 // Values read from the azd environment fall back to sensible defaults when deploying with plain az CLI.
 param workloadName = readEnvironmentVariable('WORKLOAD_NAME', 'lowmaint')
-param environmentName = readEnvironmentVariable('AZURE_ENV_NAME', 'dev')
+param environmentName = readEnvironmentVariable('ENVIRONMENT_NAME', 'dev')
 param location = readEnvironmentVariable('AZURE_LOCATION', 'swedencentral')
 param adminPrincipalId = readEnvironmentVariable('AZURE_PRINCIPAL_ID', '')
+param adminPrincipalType = readEnvironmentVariable('ADMIN_PRINCIPAL_TYPE', 'User')
 
 param tags = {
   owner: 'platform-team'

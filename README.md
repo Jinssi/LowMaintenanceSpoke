@@ -2,7 +2,7 @@
 
 A preconfigured, private **spoke** for hosting many small apps on Azure Container Apps, with
 **Azure AI Foundry**, **Azure Monitor alerting** and two **Azure SRE Agents** (L1 triage, L2 responder),
-deployed with one command (`azd provision`).
+deployed with `azd provision` or the platform-only `azd up` workflow.
 
 It's simplified from the [Azure Container Apps landing zone accelerator](https://github.com/Azure/ACA-Landing-Zone-Accelerator)
 (`aca-internal` scenario). It's built from [Azure Verified Modules](https://aka.ms/avm) pinned to exact versions,
@@ -27,6 +27,22 @@ official [microsoft/sre-agent](https://github.com/microsoft/sre-agent) IaC templ
 See [docs/traffic-flows.svg](docs/traffic-flows.svg) for ingress, private endpoint, egress and DNS flows, and
 [docs/sre-operations.svg](docs/sre-operations.svg) for the alert → ticket → agent flow.
 
+### Architecture canvas
+
+The project [architecture extension](.github/extensions/architecture/extension.mjs) provides the
+`lowmaintenance-spoke-architecture` Copilot canvas. Ask Copilot to open it to browse all three diagrams,
+zoom the SVG or PNG images, download files and inspect the Mermaid source.
+The `read_diagram` action accepts `diagram` with `architecture`, `traffic-flows` or `sre-operations`.
+
+The viewer is read-only. The files in `docs/` are its durable state; it does not create private storage
+or change infrastructure. After editing a `.mmd` file, regenerate the images with
+`node tools/mermaid/render.mjs` and select **Refresh files** in the canvas.
+See the [renderer setup](tools/mermaid/README.md) for prerequisites.
+
+Validate the extension with `node --check .github/extensions/architecture/extension.mjs` and
+`node --test .github/extensions/architecture/viewer.test.mjs`. Reload Copilot extensions after
+changing the viewer code.
+
 ## Quick start
 
 Prerequisites: Azure CLI, Azure Developer CLI (`azd`), PowerShell 7, and Owner (or Contributor + User Access
@@ -37,8 +53,8 @@ or set `DEPLOY_SRE_AGENTS=false`.
 ```powershell
 azd auth login
 az login --scope "https://azuresre.dev/.default"   # data-plane token used to configure the SRE agents
-azd env new dev                      # environment name: 2-6 chars
-azd env set AZURE_LOCATION swedencentral
+azd env new dev --subscription <subscription-id> --location swedencentral
+azd env set ENVIRONMENT_NAME dev     # resource-name suffix: 2-6 chars; independent of the azd environment name
 azd env set ALERT_EMAILS "oncall@contoso.com"       # Sev0/Sev1, Resource Health and Service Health e-mails
 
 # Choose ONE connectivity mode:
@@ -50,11 +66,12 @@ azd env set HUB_VNET_RESOURCE_ID /subscriptions/.../virtualNetworks/vnet-hub
 azd env set HUB_FIREWALL_PRIVATE_IP 10.0.0.4
 #  c) Neither: an isolated spoke (no peering, no forced egress)
 
-azd provision                        # deploys the platform, then configures the SRE agents (postprovision hook)
+azd up                               # provisions the platform, then configures the SRE agents
 ./scripts/deploy-app.ps1 -Name hello # deploys the sample app (with its alert rules)
 ```
 
-`azd provision` is idempotent. Re-run it after changing any setting.
+`azd up` is configured as a platform-only workflow, so it is equivalent to `azd provision` for this repository;
+app slots remain independent. Both commands are idempotent. Re-run either after changing a platform setting.
 
 ## Configuration
 
@@ -64,7 +81,8 @@ environment values, so you don't have to edit the file:
 | azd env value | Parameter | Default | Purpose |
 |---|---|---|---|
 | `WORKLOAD_NAME` | `workloadName` | `lowmaint` | Prefix for all names (≤10 chars) |
-| `AZURE_ENV_NAME` | `environmentName` | `dev` | Environment (≤6 chars) |
+| `ENVIRONMENT_NAME` | `environmentName` | `dev` | Resource-name environment suffix (2–6 chars) |
+| `ADMIN_PRINCIPAL_TYPE` | `adminPrincipalType` | `User` | Type for `AZURE_PRINCIPAL_ID`: `User`, `Group`, or `ServicePrincipal` |
 | `DEPLOY_TEST_HUB` | `deployTestHub` | `false` | Minimal hub for labs |
 | `HUB_VNET_RESOURCE_ID` | `hubVnetResourceId` | – | Existing platform hub |
 | `HUB_FIREWALL_PRIVATE_IP` | `hubFirewallPrivateIp` | – | Next hop for `0.0.0.0/0` |
@@ -81,6 +99,31 @@ Other parameters (edit `main.bicepparam`): `spokeAddressSpace`, `spokeSubnets`, 
 `deployFoundry`, `foundryModelDeployments`, `appGatewayFrontend` (`Public`/`Private`), `appGatewayWafMode`,
 `zoneRedundant`, `logRetentionInDays`, `sreDefaultModelProvider`, `sreDefaultModelName`,
 `sreMonthlyAgentUnitLimits`, `sreUpgradeChannel`.
+
+The `AZURE_ENV_NAME` value maintained by azd identifies the local/pipeline state container and can be longer;
+it is not used for resource naming. Keep `ENVIRONMENT_NAME` short.
+
+## Pipeline delivery
+
+[`.github/workflows/deploy-platform.yml`](.github/workflows/deploy-platform.yml) provides a manual
+`preview` or `apply` workflow using GitHub OIDC. The repository remains pipeline-provider neutral: the workflow
+is an executable reference for transforming the same commands into another CI/CD system.
+
+1. Configure an Entra federated identity for the GitHub repository with permission to deploy the target
+   subscription. The identity needs Owner, or Contributor plus User Access Administrator.
+2. Create a GitHub environment (for example `dev`) and add `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and
+   `AZURE_SUBSCRIPTION_ID` secrets.
+3. Optionally add environment variables from the [Configuration](#configuration) table. The workflow derives
+   the OIDC service principal object ID from its token and grants that identity Key Vault, ACR, Foundry, and SRE
+   Agent administrator access. Set `AZURE_PRINCIPAL_ID` and `ADMIN_PRINCIPAL_TYPE` explicitly only to override
+   that assignment.
+   Store an optional test-hub `JUMPBOX_SSH_PUBLIC_KEY` and private-CA `APPS_CA_CERT_BASE64` as secrets.
+4. Run **Deploy Azure platform**, select `preview` first, review the ARM what-if, then select `apply`.
+
+The job creates an ephemeral azd environment, runs Bicep and SRE payload validation, previews the complete
+deployment, and only provisions on `apply`. The workflow uses `azd provision --no-prompt`; the same environment
+values can be exported by another pipeline. The post-provision SRE hook is intentionally fail-fast, so a
+successful job means both infrastructure and agent data-plane configuration completed.
 
 ### IP plan
 
